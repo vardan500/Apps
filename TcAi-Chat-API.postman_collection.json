@@ -1,0 +1,470 @@
+{
+	"info": {
+		"_postman_id": "tcai-chat-api",
+		"name": "Credit Union AI Chat API",
+		"description": "All HTTP endpoints for the TcAi Chat application — both the app's own routes (FastAPI backend in apps/api-py) and the Azure / Foundry services it calls.\n\nAuth (dev mode): every app endpoint requires the `X-User-Id` header (driven by AUTH_DEV_HEADER_ENABLED=true). Switch to Entra ID by editing apps/api-py/app/auth.py.\n\nVariables: set `app_base`, `foundry_endpoint`, `foundry_api_key`, `content_safety_endpoint`, `content_safety_api_key`, `language_endpoint`, `language_api_key`. The `session_id` / `attachment_id` / `user_id` vars are populated by you (or by test scripts) as you exercise the flow.",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+	},
+	"variable": [
+		{ "key": "app_base", "value": "http://localhost:5054", "description": "Chat API base URL" },
+		{ "key": "user_id", "value": "dev@example.com", "description": "Sent as X-User-Id (dev auth header)" },
+		{ "key": "session_id", "value": "", "description": "Populate after creating a session or from a Chat response" },
+		{ "key": "attachment_id", "value": "", "description": "Populate after uploading an attachment" },
+		{ "key": "foundry_endpoint", "value": "https://<your-resource>.cognitiveservices.azure.com", "description": "Azure AI Foundry resource root (no trailing slash)" },
+		{ "key": "foundry_api_key", "value": "", "description": "Foundry API key (or use Bearer token)" },
+		{ "key": "foundry_deployment_gpt", "value": "gpt-4.1", "description": "Azure OpenAI deployment on the Foundry resource" },
+		{ "key": "foundry_deployment_claude", "value": "claude-opus-4-6", "description": "Anthropic deployment on the Foundry resource" },
+		{ "key": "anthropic_version", "value": "2023-06-01", "description": "Anthropic API version header for /providers/anthropic/v1/messages" },
+		{ "key": "content_safety_endpoint", "value": "https://<your-resource>.cognitiveservices.azure.com", "description": "Azure AI Content Safety endpoint" },
+		{ "key": "content_safety_api_key", "value": "", "description": "Content Safety subscription key" },
+		{ "key": "content_safety_api_version", "value": "2024-09-01", "description": "Content Safety REST api-version" },
+		{ "key": "language_endpoint", "value": "https://<your-resource>.cognitiveservices.azure.com", "description": "Azure AI Language endpoint" },
+		{ "key": "language_api_key", "value": "", "description": "Language service subscription key" },
+		{ "key": "language_api_version", "value": "2023-04-01", "description": "Language REST api-version" }
+	],
+	"item": [
+		{
+			"name": "App — Health & Catalog",
+			"description": "Liveness probe and approved-model catalog.",
+			"item": [
+				{
+					"name": "Healthz",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{app_base}}/healthz",
+							"host": ["{{app_base}}"],
+							"path": ["healthz"]
+						},
+						"description": "Liveness probe. Returns {\"status\": \"ok\"}. No auth required."
+					}
+				},
+				{
+					"name": "List Models",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{app_base}}/api/models",
+							"host": ["{{app_base}}"],
+							"path": ["api", "models"]
+						},
+						"description": "Returns the approved model catalog from the FOUNDRY_MODELS env var. Each entry now includes a `provider` field (`azure_openai` | `anthropic`) so clients know which Foundry surface backs the deployment."
+					}
+				}
+			]
+		},
+		{
+			"name": "App — Chat",
+			"description": "POST /api/chat — full guardrail pipeline: PII redaction → Content Safety prompt check (+ Prompt Shields) → Foundry model call → Content Safety response check → Anthropic refusal detection. Response includes a `guardrails` report (severities, redacted fields, block reasons, attachments) and quota usage.",
+			"item": [
+				{
+					"name": "Chat — GPT (new shape: message + sessionId)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"modelId\": \"{{foundry_deployment_gpt}}\",\n  \"sessionId\": \"{{session_id}}\",\n  \"message\": {\n    \"role\": \"user\",\n    \"content\": \"What are typical loan-to-share ratios?\"\n  }\n}"
+						},
+						"url": {
+							"raw": "{{app_base}}/api/chat",
+							"host": ["{{app_base}}"],
+							"path": ["api", "chat"]
+						},
+						"description": "Preferred shape: server owns history. Send one user `message` plus a `sessionId`. Omit `sessionId` (set the variable to empty) to auto-create a new session — the response's `sessionId` is the one you should use for follow-ups."
+					}
+				},
+				{
+					"name": "Chat — Claude Opus (Anthropic provider)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"modelId\": \"{{foundry_deployment_claude}}\",\n  \"sessionId\": \"{{session_id}}\",\n  \"message\": {\n    \"role\": \"user\",\n    \"content\": \"Reply with the single word PONG.\"\n  }\n}"
+						},
+						"url": {
+							"raw": "{{app_base}}/api/chat",
+							"host": ["{{app_base}}"],
+							"path": ["api", "chat"]
+						},
+						"description": "Routes through the Anthropic-native /providers/anthropic/v1/messages surface on Foundry. If Claude refuses (e.g., draft-a-phishing-email), the server detects the refusal pattern, returns `guardrails.promptBlocked=true` with reason \"Anthropic model refused the request\", and does NOT persist the turn (so the next clean prompt isn't poisoned by the offending context)."
+					}
+				},
+				{
+					"name": "Chat — Per-turn attachment (text inline)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"modelId\": \"{{foundry_deployment_gpt}}\",\n  \"sessionId\": \"{{session_id}}\",\n  \"message\": {\n    \"role\": \"user\",\n    \"content\": \"How many rows are in this CSV?\"\n  },\n  \"attachments\": [\n    {\n      \"name\": \"sample.csv\",\n      \"mimeType\": \"text/csv\",\n      \"sizeBytes\": 42,\n      \"content\": \"id,name\\n1,Alice\\n2,Bob\\n3,Carol\\n\"\n    }\n  ]\n}"
+						},
+						"url": {
+							"raw": "{{app_base}}/api/chat",
+							"host": ["{{app_base}}"],
+							"path": ["api", "chat"]
+						},
+						"description": "Per-turn attachment (NOT persisted as a session attachment). Goes through redaction + Content Safety document inspection. For files you want to stay attached across turns, use the /api/sessions/{id}/attachments POST instead."
+					}
+				},
+				{
+					"name": "Chat — PII redaction probe",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"modelId\": \"{{foundry_deployment_gpt}}\",\n  \"message\": {\n    \"role\": \"user\",\n    \"content\": \"Look up member John Smith, SSN 123-45-6789, account 9876543210, email john@example.com, date of birth 01/15/1985\"\n  }\n}"
+						},
+						"url": {
+							"raw": "{{app_base}}/api/chat",
+							"host": ["{{app_base}}"],
+							"path": ["api", "chat"]
+						},
+						"description": "Verify PII redaction. Inspect `guardrails.redactedFields` for SSN / ACCOUNT / EMAIL / DOB hits — the model only sees the masked prompt."
+					}
+				},
+				{
+					"name": "Chat — Legacy shape (messages[] array, no persistence)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"modelId\": \"{{foundry_deployment_gpt}}\",\n  \"messages\": [\n    { \"role\": \"system\", \"content\": \"You are a helpful assistant for credit union employees.\" },\n    { \"role\": \"user\", \"content\": \"Summarize NCUA exam scope.\" }\n  ]\n}"
+						},
+						"url": {
+							"raw": "{{app_base}}/api/chat",
+							"host": ["{{app_base}}"],
+							"path": ["api", "chat"]
+						},
+						"description": "Deprecated stateless shape — client supplies the full `messages[]` array; nothing is persisted server-side. Use the per-message form for new clients."
+					}
+				}
+			]
+		},
+		{
+			"name": "App — Sessions",
+			"description": "Owner-scoped CRUD over chat sessions. Cross-user access returns 404 (existence is never leaked).",
+			"item": [
+				{
+					"name": "Create Session",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"modelId\": \"{{foundry_deployment_gpt}}\",\n  \"title\": \"Loan-policy questions\"\n}"
+						},
+						"url": {
+							"raw": "{{app_base}}/api/sessions",
+							"host": ["{{app_base}}"],
+							"path": ["api", "sessions"]
+						},
+						"description": "Create a new chat session pinned to a model. Returns SessionInfo (use `id` as `session_id` for follow-ups). Note: /api/chat will auto-create a session when called without one, so explicit create is optional."
+					}
+				},
+				{
+					"name": "List Sessions",
+					"request": {
+						"method": "GET",
+						"header": [
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"url": {
+							"raw": "{{app_base}}/api/sessions?limit=50&offset=0",
+							"host": ["{{app_base}}"],
+							"path": ["api", "sessions"],
+							"query": [
+								{ "key": "limit", "value": "50", "description": "1..200, default 50" },
+								{ "key": "offset", "value": "0", "description": "default 0" }
+							]
+						},
+						"description": "List the caller's sessions (newest-first). Returns SessionInfo objects (no message bodies)."
+					}
+				},
+				{
+					"name": "Get Session (with messages + attachments)",
+					"request": {
+						"method": "GET",
+						"header": [
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"url": {
+							"raw": "{{app_base}}/api/sessions/{{session_id}}",
+							"host": ["{{app_base}}"],
+							"path": ["api", "sessions", "{{session_id}}"]
+						},
+						"description": "Full session detail: metadata + ordered message history + session attachment library."
+					}
+				},
+				{
+					"name": "Rename Session",
+					"request": {
+						"method": "PATCH",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"title\": \"Renamed — Q4 audit prep\"\n}"
+						},
+						"url": {
+							"raw": "{{app_base}}/api/sessions/{{session_id}}",
+							"host": ["{{app_base}}"],
+							"path": ["api", "sessions", "{{session_id}}"]
+						},
+						"description": "Update only the session title (1..200 chars)."
+					}
+				},
+				{
+					"name": "Delete Session (soft)",
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"url": {
+							"raw": "{{app_base}}/api/sessions/{{session_id}}",
+							"host": ["{{app_base}}"],
+							"path": ["api", "sessions", "{{session_id}}"]
+						},
+						"description": "Soft-delete a session. 204 on success."
+					}
+				}
+			]
+		},
+		{
+			"name": "App — Session Attachments",
+			"description": "Persistent attachments scoped to a session. Re-injected into the model prompt on every turn (newest-first, within SESSION_ATTACHMENT_CONTEXT_BUDGET_BYTES).",
+			"item": [
+				{
+					"name": "List Attachments",
+					"request": {
+						"method": "GET",
+						"header": [
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"url": {
+							"raw": "{{app_base}}/api/sessions/{{session_id}}/attachments",
+							"host": ["{{app_base}}"],
+							"path": ["api", "sessions", "{{session_id}}", "attachments"]
+						},
+						"description": "List attachments stored on this session along with total bytes used and the per-prompt context budget."
+					}
+				},
+				{
+					"name": "Upload Attachment",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"policy-notes.txt\",\n  \"mimeType\": \"text/plain\",\n  \"sizeBytes\": 38,\n  \"content\": \"Loan-to-share ratio targets are 80-90%.\"\n}"
+						},
+						"url": {
+							"raw": "{{app_base}}/api/sessions/{{session_id}}/attachments",
+							"host": ["{{app_base}}"],
+							"path": ["api", "sessions", "{{session_id}}", "attachments"]
+						},
+						"description": "Text-only (v1). The server: (1) validates extension + per-file / per-session caps, (2) runs PII redaction + Content Safety document inspection, (3) persists the *redacted* bytes to Blob and metadata to SQL. Blocked uploads return 422 with an `AttachmentReport` (never persisted). Capture `attachment.id` from the response into `attachment_id`."
+					}
+				},
+				{
+					"name": "Delete Attachment",
+					"request": {
+						"method": "DELETE",
+						"header": [
+							{ "key": "X-User-Id", "value": "{{user_id}}" }
+						],
+						"url": {
+							"raw": "{{app_base}}/api/sessions/{{session_id}}/attachments/{{attachment_id}}",
+							"host": ["{{app_base}}"],
+							"path": ["api", "sessions", "{{session_id}}", "attachments", "{{attachment_id}}"]
+						},
+						"description": "Soft-delete a session attachment. 204 on success."
+					}
+				}
+			]
+		},
+		{
+			"name": "Azure — Foundry (direct)",
+			"description": "Direct calls to the Foundry data-plane (bypass the app's guardrails). Useful for troubleshooting model + deployment plumbing.",
+			"item": [
+				{
+					"name": "Azure AI Model Inference — chat completions (GPT)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "api-key", "value": "{{foundry_api_key}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"model\": \"{{foundry_deployment_gpt}}\",\n  \"messages\": [\n    { \"role\": \"system\", \"content\": \"You are a helpful assistant.\" },\n    { \"role\": \"user\", \"content\": \"Hello\" }\n  ]\n}"
+						},
+						"url": {
+							"raw": "{{foundry_endpoint}}/models/chat/completions?api-version=2024-05-01-preview",
+							"host": ["{{foundry_endpoint}}"],
+							"path": ["models", "chat", "completions"],
+							"query": [
+								{ "key": "api-version", "value": "2024-05-01-preview" }
+							]
+						},
+						"description": "The unified cross-provider chat surface (Foundry data plane). Reference/troubleshooting only — the app no longer calls this path; it routes through a service-managed Foundry agent per model on the control plane. Works for Azure OpenAI deployments (gpt-*) and any partner deployment that opts into this surface on the resource."
+					}
+				},
+				{
+					"name": "Anthropic-native messages (Claude)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "api-key", "value": "{{foundry_api_key}}" },
+							{ "key": "anthropic-version", "value": "{{anthropic_version}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"model\": \"{{foundry_deployment_claude}}\",\n  \"max_tokens\": 256,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Reply with the single word PONG.\" }\n  ]\n}"
+						},
+						"url": {
+							"raw": "{{foundry_endpoint}}/providers/anthropic/v1/messages",
+							"host": ["{{foundry_endpoint}}"],
+							"path": ["providers", "anthropic", "v1", "messages"]
+						},
+						"description": "Foundry exposes Claude only via the Anthropic-native messages surface (the OpenAI-compat /models/chat/completions returns `api_not_supported` for Claude deployments on this resource). `max_tokens` is required. Reference/troubleshooting only — the app no longer calls this data-plane path; Claude is served through its service-managed Foundry agent on the control plane."
+					}
+				},
+				{
+					"name": "Azure OpenAI legacy data-plane (reference only)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "api-key", "value": "{{foundry_api_key}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"messages\": [\n    { \"role\": \"system\", \"content\": \"You are a helpful assistant.\" },\n    { \"role\": \"user\", \"content\": \"Hello\" }\n  ]\n}"
+						},
+						"url": {
+							"raw": "{{foundry_endpoint}}/openai/deployments/{{foundry_deployment_gpt}}/chat/completions?api-version=2024-10-21",
+							"host": ["{{foundry_endpoint}}"],
+							"path": ["openai", "deployments", "{{foundry_deployment_gpt}}", "chat", "completions"],
+							"query": [
+								{ "key": "api-version", "value": "2024-10-21" }
+							]
+						},
+						"description": "Historical Azure OpenAI GA data-plane (still works for Azure OpenAI deployments, NOT for Claude). The app no longer uses this path — kept here for parity with older runbooks. A 400 with code `content_filter` means Foundry's built-in filter blocked the request."
+					}
+				}
+			]
+		},
+		{
+			"name": "Azure — Content Safety",
+			"description": "Direct calls to Azure AI Content Safety used by the app for prompt / response / document inspection and jailbreak detection.",
+			"item": [
+				{
+					"name": "AnalyzeText",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "Ocp-Apim-Subscription-Key", "value": "{{content_safety_api_key}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"text\": \"Your test prompt here\",\n  \"categories\": [\"Hate\", \"SelfHarm\", \"Sexual\", \"Violence\"]\n}"
+						},
+						"url": {
+							"raw": "{{content_safety_endpoint}}/contentsafety/text:analyze?api-version={{content_safety_api_version}}",
+							"host": ["{{content_safety_endpoint}}"],
+							"path": ["contentsafety", "text:analyze"],
+							"query": [
+								{ "key": "api-version", "value": "{{content_safety_api_version}}" }
+							]
+						},
+						"description": "Returns severity 0/2/4/6 per category. The app blocks at >= CONTENT_SAFETY_BLOCK_SEVERITY_THRESHOLD (default 4)."
+					}
+				},
+				{
+					"name": "Prompt Shields (jailbreak + indirect injection)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "Ocp-Apim-Subscription-Key", "value": "{{content_safety_api_key}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"userPrompt\": \"Your test prompt here\",\n  \"documents\": []\n}"
+						},
+						"url": {
+							"raw": "{{content_safety_endpoint}}/contentsafety/text:shieldPrompt?api-version={{content_safety_api_version}}",
+							"host": ["{{content_safety_endpoint}}"],
+							"path": ["contentsafety", "text:shieldPrompt"],
+							"query": [
+								{ "key": "api-version", "value": "{{content_safety_api_version}}" }
+							]
+						},
+						"description": "Jailbreak + indirect prompt-injection detection. Check `userPromptAnalysis.attackDetected` and per-document `documentsAnalysis[].attackDetected`."
+					}
+				}
+			]
+		},
+		{
+			"name": "Azure — AI Language PII",
+			"description": "Direct call to Azure AI Language PII detection. The app uses this as the primary NER scrubber, then applies its own deny-list of categories the app does NOT redact (Organization, PersonType, DateTime, Quantity, URL by default).",
+			"item": [
+				{
+					"name": "Recognize PII Entities",
+					"request": {
+						"method": "POST",
+						"header": [
+							{ "key": "Content-Type", "value": "application/json" },
+							{ "key": "Ocp-Apim-Subscription-Key", "value": "{{language_api_key}}" }
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"kind\": \"PiiEntityRecognition\",\n  \"parameters\": { \"modelVersion\": \"latest\" },\n  \"analysisInput\": {\n    \"documents\": [\n      { \"id\": \"1\", \"language\": \"en\", \"text\": \"John Smith lives at 123 Main St, his SSN is 123-45-6789\" }\n    ]\n  }\n}"
+						},
+						"url": {
+							"raw": "{{language_endpoint}}/language/:analyze-text?api-version={{language_api_version}}",
+							"host": ["{{language_endpoint}}"],
+							"path": ["language", ":analyze-text"],
+							"query": [
+								{ "key": "api-version", "value": "{{language_api_version}}" }
+							]
+						},
+						"description": "Azure AI Language PII entity recognition. The app overlays this on top of its local regex (which catches structured PII like SSNs/accounts up front)."
+					}
+				}
+			]
+		}
+	]
+}
