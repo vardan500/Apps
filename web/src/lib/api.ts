@@ -210,6 +210,21 @@ export async function sendChat(
   return jsonOrThrow<ChatResponse>(r);
 }
 
+// Same request/response contract as sendChat, but the API runs the guardrail
+// pipeline via the in-process guardrail_workflow (POST /api/workflow-chat).
+// Attachments are not supported on this path yet, so it takes none.
+export async function sendWorkflowChat(
+  modelId: string,
+  message: ChatMessage,
+  sessionId: string | null,
+): Promise<ChatResponse> {
+  const r = await authedFetch(`${API_BASE}/api/workflow-chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ modelId, sessionId, message }) });
+  return jsonOrThrow<ChatResponse>(r);
+}
+
 // Client-side limits — kept in sync with apps/api-py/app/config.py defaults.
 // The server is the source of truth and will reject anything over its own limits.
 export const ATTACHMENT_LIMITS = {

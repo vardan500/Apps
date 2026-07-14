@@ -1,0 +1,19 @@
+# Hosted (Runtime B) container dependencies.
+#
+# NOTE: the container must also be able to `import guardrail_workflow`. Deploy
+# the whole guardrail-workflow package folder (entry-point hosted/main.py) so the
+# sibling `guardrail_workflow/` package is importable, OR build+install a wheel of
+# it and add it here. See the package README "Deploy Runtime B".
+#
+# While the Agent Framework is in preview, `--pre` may be required:
+#   pip install -r requirements.txt --pre
+
+agent-framework-core>=1.10,<2
+agent-framework-foundry>=1.10,<2
+azure-ai-contentsafety==1.0.0
+azure-ai-textanalytics==5.3.0
+azure-identity>=1.19
+httpx>=0.27
+pydantic>=2.7
+fastapi>=0.115
+uvicorn[standard]>=0.32

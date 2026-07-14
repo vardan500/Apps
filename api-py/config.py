@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     # FoundryAgentProvider raises at startup if it's empty.
     foundry_project_endpoint: str = ""
 
+    # Additive path: gate POST /api/workflow-chat, which runs the guardrail
+    # pipeline via the in-process guardrail_workflow (Runtime A) instead of the
+    # inline /api/chat pipeline. Enabled by default; set false to hide the route.
+    workflow_chat_enabled: bool = True
+
     content_safety_endpoint: str = ""
     content_safety_api_key: Optional[str] = None
     content_safety_block_severity_threshold: int = 4

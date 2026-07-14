@@ -24,6 +24,7 @@ import {
   listSessionAttachments,
   renameSession,
   sendChat,
+  sendWorkflowChat,
   setUserId,
   uploadSessionAttachment,
 } from "../lib/api";
@@ -297,6 +298,10 @@ export default function Home() {
     useState<SessionAttachmentList | null>(null);
   const [uploadingSessionFile, setUploadingSessionFile] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Route sends through POST /api/workflow-chat (guardrail workflow) instead of
+  // /api/chat. Attachments aren't supported on that path, so they're disabled
+  // while it's on; a send that still has attachments falls back to /api/chat.
+  const [useWorkflow, setUseWorkflow] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const sessionFileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -346,6 +351,21 @@ export default function Home() {
         if (m.length > 0) setModelId(m[0].id);
       })
       .catch((e) => setErr(String(e)));
+  }, []);
+
+  // Hydrate the workflow-mode preference after mount (avoids SSR mismatch).
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (window.localStorage.getItem("tcai.useWorkflow") === "1") setUseWorkflow(true);
+  }, []);
+
+  const toggleWorkflow = useCallback((next: boolean) => {
+    setUseWorkflow(next);
+    try {
+      window.localStorage.setItem("tcai.useWorkflow", next ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
   }, []);
 
   const refreshSessions = useCallback(() => {
@@ -597,12 +617,22 @@ export default function Home() {
     setSending(true);
     const previousActive = activeSessionId;
     try {
-      const res: ChatResponse = await sendChat(
-        modelId,
-        { role: "user", content: userMsg.content },
-        previousActive,
-        sentAttachments,
-      );
+      // Route to the guardrail-workflow endpoint when enabled — but only if
+      // there are no attachments (that path doesn't support them yet); otherwise
+      // fall back to /api/chat so the send still succeeds.
+      const routeWorkflow = useWorkflow && sentAttachments.length === 0;
+      const res: ChatResponse = routeWorkflow
+        ? await sendWorkflowChat(
+            modelId,
+            { role: "user", content: userMsg.content },
+            previousActive,
+          )
+        : await sendChat(
+            modelId,
+            { role: "user", content: userMsg.content },
+            previousActive,
+            sentAttachments,
+          );
       if (!previousActive && res.sessionId) {
         setActiveSessionId(res.sessionId);
       }
@@ -872,6 +902,7 @@ export default function Home() {
                 </div>
               )}
             </div>
+            <WorkflowToggle enabled={useWorkflow} onChange={toggleWorkflow} />
             <ModelPicker
               models={models}
               modelId={modelId}
@@ -957,7 +988,7 @@ export default function Home() {
               (userId && modelId) ? (
                 <SessionFilesPanel
                   library={sessionAttachments}
-                  disabled={sending || uploadingSessionFile || !userId || !modelId}
+                  disabled={sending || uploadingSessionFile || !userId || !modelId || useWorkflow}
                   onRemove={onRemoveSessionAttachment}
                   onPickFiles={() => sessionFileInputRef.current?.click()}
                   hasActiveSession={!!activeSessionId}
@@ -1024,8 +1055,12 @@ export default function Home() {
                 />
                 <button
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={sending || attachments.length >= ATTACHMENT_LIMITS.maxCount}
-                  title="Attach text files (.txt, .md, .csv, .json, .log, .tsv, .yaml)"
+                  disabled={sending || useWorkflow || attachments.length >= ATTACHMENT_LIMITS.maxCount}
+                  title={
+                    useWorkflow
+                      ? "Attachments aren't supported in guardrail workflow mode"
+                      : "Attach text files (.txt, .md, .csv, .json, .log, .tsv, .yaml)"
+                  }
                   aria-label="Attach file"
                   className="inline-flex items-center justify-center w-9 h-9 rounded-md transition disabled:opacity-40 disabled:cursor-not-allowed"
                   style={{ color: "var(--text-secondary)" }}
@@ -1176,6 +1211,55 @@ function SessionRow({
         </div>
       </div>
     </li>
+  );
+}
+
+// ============================================================================
+// Guardrail workflow toggle
+// ============================================================================
+
+function WorkflowToggle({
+  enabled,
+  onChange,
+}: {
+  enabled: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={enabled}
+      onClick={() => onChange(!enabled)}
+      title={
+        enabled
+          ? "Guardrail workflow ON — sends run through POST /api/workflow-chat. Attachments are disabled."
+          : "Route sends through the guardrail workflow endpoint (POST /api/workflow-chat)."
+      }
+      className="inline-flex items-center gap-2 h-8 px-2.5 rounded-md text-[12px] transition"
+      style={{
+        background: enabled ? "var(--brand-primary-soft)" : "var(--surface-subtle)",
+        border: `1px solid ${enabled ? "var(--brand-primary)" : "var(--border-subtle)"}`,
+        color: "var(--text-secondary)",
+      }}
+    >
+      <span
+        aria-hidden
+        className="inline-flex items-center w-7 h-4 rounded-full p-0.5 transition"
+        style={{ background: enabled ? "var(--brand-primary)" : "var(--border-strong)" }}
+      >
+        <span
+          className="w-3 h-3 rounded-full bg-white transition-transform"
+          style={{ transform: enabled ? "translateX(12px)" : "translateX(0)" }}
+        />
+      </span>
+      <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+        Workflow
+      </span>
+      <span className="text-[10px] uppercase tracking-[0.06em]" style={{ color: "var(--text-muted)" }}>
+        beta
+      </span>
+    </button>
   );
 }
 

@@ -10,6 +10,13 @@ httpx==0.27.2
 agent-framework-foundry>=1.0.0
 azure-ai-projects>=2.2,<3
 azure-identity==1.19.0
+# In-process guardrail workflow (Runtime A) backing POST /api/workflow-chat.
+# Editable local install (relative to this file's dir); pulls agent-framework-core,
+# already provided transitively by agent-framework-foundry. Run `pip install -r
+# requirements.txt` from the api-py directory. NOTE for App Service deploy: the
+# zip package (deploy.ps1) must also include apps/agents/guardrail-workflow, or
+# build+pin a wheel of it, since the relative path won't resolve on Oryx.
+-e ../agents/guardrail-workflow
 # Validates Entra ID access tokens in-process when AUTH_JWT_ENABLED=true
 # (MSAL frontend forwards the bearer token; no App Service Easy Auth needed).
 fastapi-azure-auth>=4.4,<5

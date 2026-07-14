@@ -30,6 +30,7 @@ from config import Settings, get_settings
 from db import create_engine, create_session_factory
 from routes.attachments import router as attachments_router
 from routes.sessions import router as sessions_router
+from routes.workflow_chat import router as workflow_chat_router
 from schemas import (
     AttachmentReport,
     ChatMessage,
@@ -43,7 +44,10 @@ from schemas import (
 from services.content_safety import ContentSafetyGuard
 from services.language_pii import PiiScrubber
 from services.llm import LLMProvider, build_llm_provider
+from services.llm.workflow_router import CatalogModelRouter
 from services.model_catalog import ModelCatalog
+
+from guardrail_workflow import build_guardrail_workflow
 from services.storage import (
     SessionForbidden,
     SessionNotFound,
@@ -161,6 +165,20 @@ async def lifespan(app: FastAPI):
     app.state.stores = stores
     app.state.usage = UsageTracker(settings, stores.usage)
 
+    # Additive Runtime A: build the in-process guardrail workflow (reuses the
+    # singletons above) that backs POST /api/workflow-chat. The legacy inline
+    # /api/chat pipeline is untouched.
+    app.state.guardrail_workflow = None
+    if settings.workflow_chat_enabled:
+        router = CatalogModelRouter(
+            app.state.foundry, app.state.catalog, _content_filter_detail
+        )
+        app.state.guardrail_workflow = build_guardrail_workflow(
+            redactor=app.state.redactor,
+            guard=app.state.guard,
+            router=router,
+        )
+
     try:
         yield
     finally:
@@ -221,6 +239,7 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 
 app.include_router(sessions_router)
 app.include_router(attachments_router)
+app.include_router(workflow_chat_router)
 
 
 @app.get("/healthz")

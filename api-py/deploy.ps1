@@ -13,6 +13,9 @@
     * Stages a clean copy and excludes .env, data/ (local SQLite) and caches
       before zipping; aborts if .env still slips in (secrets belong in App
       Service settings / Key Vault, prod uses managed identity)
+    * Vendors the sibling guardrail-workflow package into vendor/ and rewrites
+      the requirements editable path so Oryx can install it (the monorepo-
+      relative '-e ../agents/guardrail-workflow' path doesn't exist in wwwroot)
     * Zips with [System.IO.Compression.ZipFile] so dotfiles (.deployment) are
       preserved -- PowerShell's Compress-Archive silently skips them
     * Deploys via 'az webapp deploy --type zip'
@@ -176,6 +179,42 @@ Get-ChildItem -Path $staging -Recurse -Force -Directory -ErrorAction SilentlyCon
     Where-Object { $excludeNames -contains $_.Name } |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
+# --- Vendor the in-process guardrail-workflow package ----------------------
+# requirements.txt installs it via a relative editable path
+# (-e ../agents/guardrail-workflow) that only exists in the monorepo checkout.
+# Oryx builds from the deployed zip (wwwroot) alone, so copy the package into
+# the zip under vendor/ and rewrite the requirements line to install it there.
+Section "Vendoring guardrail-workflow package"
+$pkgSrc = Join-Path $scriptDir "..\agents\guardrail-workflow"
+if (-not (Test-Path (Join-Path $pkgSrc "pyproject.toml"))) {
+    throw "guardrail-workflow package not found at ../agents/guardrail-workflow (required by requirements.txt)."
+}
+$vendorDir = Join-Path $staging "vendor\guardrail-workflow"
+New-Item -ItemType Directory -Path $vendorDir -Force | Out-Null
+# Only the installable bits — the guardrail_workflow package + pyproject (+README).
+# hosted/ and tests/ aren't needed for the in-process (Runtime A) install.
+Copy-Item (Join-Path $pkgSrc "pyproject.toml") -Destination $vendorDir -Force
+Copy-Item (Join-Path $pkgSrc "README.md") -Destination $vendorDir -Force -ErrorAction SilentlyContinue
+Copy-Item (Join-Path $pkgSrc "guardrail_workflow") -Destination $vendorDir -Recurse -Force
+Get-ChildItem -Path $vendorDir -Recurse -Force -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Info "Vendored guardrail_workflow -> vendor/guardrail-workflow"
+
+# Rewrite the editable monorepo path to the vendored path in the STAGED
+# requirements.txt only (the source file under version control is untouched).
+$stagedReq = Join-Path $staging "requirements.txt"
+# Match just the "-e ../agents/guardrail-workflow" token (no trailing anchor) so
+# it's CRLF-safe and preserves the line ending; replace only that span.
+$reqRaw = Get-Content $stagedReq -Raw
+$reqPattern = '(?m)^[ \t]*-e[ \t]+\.\./agents/guardrail-workflow'
+if ($reqRaw -match $reqPattern) {
+    $reqRaw = [regex]::Replace($reqRaw, $reqPattern, './vendor/guardrail-workflow')
+    Set-Content -Path $stagedReq -Value $reqRaw -Encoding UTF8 -NoNewline
+    Info "Rewrote requirements.txt: -e ../agents/guardrail-workflow -> ./vendor/guardrail-workflow"
+} else {
+    Write-Warning "Did not find '-e ../agents/guardrail-workflow' in requirements.txt to rewrite -- the vendored package may not be installed on the server."
+}
+
 $zip = Join-Path $env:TEMP "api-deploy-$ApiApp.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
 
@@ -192,6 +231,8 @@ $hasMain       = $entryNames -contains 'main.py'
 $hasDeployment = $entryNames -contains '.deployment'
 $hasEnv        = $entryNames -contains '.env'
 $hasVenv       = [bool]($entryNames | Where-Object { $_ -like '.venv/*' })
+$hasVendorProj = $entryNames -contains 'vendor/guardrail-workflow/pyproject.toml'
+$hasVendorPkg  = $entryNames -contains 'vendor/guardrail-workflow/guardrail_workflow/__init__.py'
 $entryCount    = $archive.Entries.Count
 $archive.Dispose()
 
@@ -200,6 +241,9 @@ if (-not $hasMain)       { throw "main.py missing from zip root -- aborting." }
 if (-not $hasDeployment) { Write-Warning ".deployment missing from zip root -- Oryx build may not trigger." }
 if ($hasEnv)             { throw ".env was included in the zip; aborting (secrets must live in App Service settings / Key Vault, not source)." }
 if ($hasVenv)            { throw ".venv was included in the zip; aborting (server arch/python won't match)." }
+if (-not $hasVendorProj -or -not $hasVendorPkg) {
+    throw "vendored guardrail-workflow package missing from zip (expected vendor/guardrail-workflow) -- Oryx would fail to install requirements.txt. Aborting."
+}
 Info ("Zip: {0}  ({1:N1} KB, {2} entries)" -f $zip, ((Get-Item $zip).Length / 1KB), $entryCount)
 
 # --- Deploy ----------------------------------------------------------------
